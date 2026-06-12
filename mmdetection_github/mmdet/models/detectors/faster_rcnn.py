@@ -1,0 +1,64 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from mmdet.registry import MODELS
+from mmdet.utils import ConfigType, OptConfigType, OptMultiConfig
+from .two_stage import TwoStageDetector
+from .two_stage_raw import TwoStageRAWDetector
+
+
+@MODELS.register_module()
+class FasterRCNN(TwoStageDetector):
+    """Implementation of `Faster R-CNN <https://arxiv.org/abs/1506.01497>`_"""
+
+    def __init__(self,
+                 backbone: ConfigType,
+                 rpn_head: ConfigType,
+                 roi_head: ConfigType,
+                 train_cfg: ConfigType,
+                 test_cfg: ConfigType,
+                 neck: OptConfigType = None,
+                 data_preprocessor: OptConfigType = None,
+                 init_cfg: OptMultiConfig = None) -> None:
+        super().__init__(
+            backbone=backbone,
+            neck=neck,
+            rpn_head=rpn_head,
+            roi_head=roi_head,
+            train_cfg=train_cfg,
+            test_cfg=test_cfg,
+            init_cfg=init_cfg,
+            data_preprocessor=data_preprocessor)
+        
+@MODELS.register_module()
+class RAWFasterRCNN(TwoStageRAWDetector):
+    """Implementation of `RetinaNet <https://arxiv.org/abs/1708.02002>`_"""
+
+    def __init__(self,
+                 backbone: ConfigType,
+                 rpn_head: ConfigType,
+                 roi_head: ConfigType,
+                 train_cfg: ConfigType,
+                 test_cfg: ConfigType,
+                 cri_pix: ConfigType = None,
+                 neck: OptConfigType = None,
+                 noise_optpath=None,
+                 detection_mode: bool = True,
+                 loss_weight_schedule: OptConfigType = None,
+                 data_preprocessor: OptConfigType = None,
+                 init_cfg: OptMultiConfig = None,
+                 freeze_isp_epochs: int = 0,
+                 isp_update_interval: int = 1) -> None:
+        super().__init__(
+            backbone=backbone,
+            neck=neck,
+            rpn_head=rpn_head,
+            roi_head=roi_head,
+            train_cfg=train_cfg,
+            test_cfg=test_cfg,
+            cri_pix=cri_pix,
+            noise_optpath=noise_optpath,
+            detection_mode=detection_mode,
+            loss_weight_schedule=loss_weight_schedule,
+            init_cfg=init_cfg,
+            data_preprocessor=data_preprocessor,
+            freeze_isp_epochs=freeze_isp_epochs,
+            isp_update_interval=isp_update_interval)
