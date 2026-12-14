@@ -31,7 +31,7 @@ Instead of treating RAW adaptation and low-light enhancement as separate stages,
 ## 🧩 Model Architecture
 
 <p align="center">
-  <img src="assets/figures/fig2_architecture.svg" alt="Dark-ISP++ model architecture" width="100%">
+  <img src="assets/figures/fig2.png" alt="Dark-ISP++ model architecture" width="100%">
 </p>
 Overview of Dark-ISP++. The linear module converts Bayer RAW observations into a reliable linear-RGB representation. Spatially adaptive chromatic stabilization component first estimates a camera-prior-guided Bayer-to-RGB transform to stabilize chromatic structure, and scene-coherent radiometric alignment component then adapts signal magnitude and inter-channel coupling in the stabilized linear-RGB space. The nonlinear module performs visibility-oriented rendering through adaptive power-law tone mapping, with a training-time luminance-preserving ranking constraint to preserve patch-level brightness ordering. The whole framework is optimized for downstream perception while preserving rendered-image fidelity.
 
@@ -155,13 +155,13 @@ All images are stored as `.npz` files containing RAW Bayer pattern data. The pre
 
 ### Object Detection Results
 
-| Dataset |  Detector | Backbone | mAP@50 | Checkpoint | Config |
+| Dataset | Detector | Backbone | mAP@50 | Checkpoint | Config |
 |---------|----------|----------|--------|------------|--------|
-| NOD-Nikon |RetinaNet | ResNet-50 | 52.3 | [model](https://drive.google.com/file/d/1baDFbnGW4Bm1aBJ5lkwBZv0SQOgoga24/view?usp=sharing) | [config](mmdetection_github/configs/NOD/dark_ispp_nod_nikon_retinanet.py) |
-| NOD-Sony | RetinaNet | ResNet-50 | 57.2 | [model](https://drive.google.com/file/d/1lQ0XmJQEK_DZw7RJgwUAkLEVVZlblTXA/view?usp=sharing) | [config](mmdetection_github/configs/NOD/dark_ispp_nod_sony_retinanet.py) |
+| NOD-Nikon | RetinaNet | ResNet-50 | 53.7 | [model](https://drive.google.com/file/d/1baDFbnGW4Bm1aBJ5lkwBZv0SQOgoga24/view?usp=sharing) | [config](mmdetection_github/configs/NOD/dark_ispp_nod_nikon_retinanet.py) |
+| NOD-Sony | RetinaNet | ResNet-50 | 57.3 | [model](https://drive.google.com/file/d/1lQ0XmJQEK_DZw7RJgwUAkLEVVZlblTXA/view?usp=sharing) | [config](mmdetection_github/configs/NOD/dark_ispp_nod_sony_retinanet.py) |
 | LOD | RetinaNet | ResNet-50 | 73.1 | [model](https://drive.google.com/file/d/1dOvsPQhE3e9NRPt3poZhM4nqp4ZjAhMz/view?usp=sharing) | [config](mmdetection_github/configs/LOD/VOCmetric/dark_ispp_lod_retinanet.py) |
-| SynCOCO | RetinaNet | ResNet-50 | 41.2 | [model](https://drive.google.com/file/d/1-RnK3_28WiqlSxfHvDopl_9CKZ12BBvt/view?usp=sharing) | [config](mmdetection_github/configs/COCO/dark_ispp_syncoco_retinanet.py) |
-| AODRaw | RetinaNet | ResNet-50 | 22.2 | [model](https://drive.google.com/file/d/11pGC4dOiPv4xr53Ex-EA2742YjUcW80O/view?usp=sharing) | [config](mmdetection_github/configs/AODRaw/dark_ispp_aodraw_retinanet.py) |
+| SynCOCO | RetinaNet | ResNet-50 | 51.6 | [model](https://drive.google.com/file/d/1-RnK3_28WiqlSxfHvDopl_9CKZ12BBvt/view?usp=sharing) | [config](mmdetection_github/configs/COCO/dark_ispp_syncoco_retinanet.py) |
+| AODRaw | RetinaNet | ResNet-50 | 20.8 | [model](https://drive.google.com/file/d/11pGC4dOiPv4xr53Ex-EA2742YjUcW80O/view?usp=sharing) | [config](mmdetection_github/configs/AODRaw/dark_ispp_aodraw_retinanet.py) |
 | ROD | YOLOX | ResNet-50 | 42.9 | [model](https://drive.google.com/file/d/1-l3VYAUc0_-sseezBOX-5A6jkrbd1by4/view?usp=sharing) | [config](mmdetection_github/configs/ROD/dark_ispp_rod_yolox.py) |
 
 ### Semantic Segmentation Results
@@ -208,11 +208,11 @@ python mmdetection_github/tools/train.py \
 ```bash
 # ADE20K
 python mmsegmentation_github/tools/train.py \
-    mmsegmentation_github/configs/Dark_ISP/dark_ispp_ade20k_segformer.py
+    mmsegmentation_github/configs/ADE20K/dark_ispp_ade20k_segformer.py
 
 # NightCity
 python mmsegmentation_github/tools/train.py \
-    mmsegmentation_github/configs/NightCity/dark_ispp_nightcity_segformer.py
+    mmsegmentation_github/configs/NightCity/dark_ispp_nightcity_swin_upernet.py
 ```
 
 ### Multi-GPU Distributed Training
@@ -230,7 +230,7 @@ bash mmdetection_github/tools/dist_train.sh \
 ```bash
 # Example: 4 GPUs for ADE20K
 bash mmsegmentation_github/tools/dist_train.sh \
-    mmsegmentation_github/configs/Dark_ISP/dark_ispp_ade20k_segformer.py 4
+    mmsegmentation_github/configs/ADE20K/dark_ispp_ade20k_segformer.py 4
 ```
 
 ## 📊 Inference & Evaluation
@@ -244,10 +244,8 @@ python mmdetection_github/tools/test.py <config> <trained_ckpt>
 
 # Example
 python mmdetection_github/tools/test.py \
-    mmdetection_github/configs/NOD/dark_ispp_nod_sony_retinanet.py \
+    mmdetection_github/configs/NOD/dark_ispp_nod_nikon_retinanet.py \
     trained_ckpt/Dark-ISP++_NOD_Nikon_RetinaNet.pth
-
-
 ```
 
 #### Semantic Segmentation
@@ -257,8 +255,8 @@ python mmsegmentation_github/tools/test.py <config> <trained_ckpt>
 
 # Example
 python mmsegmentation_github/tools/test.py \
-    mmsegmentation_github/configs/Dark_ISP/dark_ispp_ade20k_segformer.py \
-    Dark-ISP++_ADE20K_SegFormer.pth
+    mmsegmentation_github/configs/ADE20K/dark_ispp_ade20k_segformer.py \
+    trained_ckpt/Dark-ISP++_ADE20K_SegFormer.pth
 ```
 
 ## 📄 License

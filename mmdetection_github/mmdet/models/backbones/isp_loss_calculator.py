@@ -9,6 +9,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from .loss_utils import (
+    TONE_ANCHORS, compute_tone_anchor,
     chromaticity_loss, exposure_loss, L_color, relaxed_L_color,
     tv_loss_weighted_channelwise, tv_loss_weighted_vector,
     tv_loss_isotropic_edge_aware, tv_loss_relative_isotropic_edge_aware,
@@ -86,6 +87,7 @@ class ISPEnhancementLossCalculator(nn.Module):
                  exposure_loss_patch_size=16,
                  exposure_ignore_dark_pixels=False,
                  exposure_loss_no_suppress_light_pixels=False,
+                 tone_anchor=None,
                  patch_exposure_tv_loss_weight=0.0,
                  exposure_patch_ranking_loss_nonlinear_weight=[3.0, 1.0],
                  ranking_max_patchs=5000,
@@ -208,6 +210,9 @@ class ISPEnhancementLossCalculator(nn.Module):
         self.exposure_loss_patch_size = exposure_loss_patch_size
         self.exposure_ignore_dark_pixels = exposure_ignore_dark_pixels
         self.exposure_loss_no_suppress_light_pixels = exposure_loss_no_suppress_light_pixels
+        if tone_anchor not in TONE_ANCHORS:
+            raise ValueError(f'Unknown tone_anchor: {tone_anchor}')
+        self.tone_anchor = tone_anchor
         self.patch_exposure_tv_loss_weight = patch_exposure_tv_loss_weight
         self.exposure_patch_ranking_loss_nonlinear_weight = exposure_patch_ranking_loss_nonlinear_weight
         self.ranking_max_patchs = ranking_max_patchs
@@ -560,10 +565,21 @@ class ISPEnhancementLossCalculator(nn.Module):
                     default_enhanced_dark_weight=default_enhanced_dark_weight,
                 )
 
+        tone_anchor_gray = None
+        if self.tone_anchor is not None and ycbcr_nonlinear_enh is not None:
+            if default_linear_enhanced_image is None:
+                raise ValueError('tone_anchor needs default_linear_enhanced_image')
+            tone_anchor_gray = rgb_to_ycbcr(compute_tone_anchor(
+                default_linear_enhanced_image, self.exposure_loss_target,
+                valid_mask=valid_mask, mode=self.tone_anchor))[:, 0]
+
         # --- Exposure loss ---
         if sum(self.exposure_loss_weight) > 0 and ycbcr_nonlinear_enh is not None:
             gray_img = ycbcr_nonlinear_enh[:, 0] if self.img_type_for_loss == 'nonlinear' else ycbcr_linear_enh[:, 0]
             ref_gray = ycbcr_nonlinear_org[:, 0] if self.exposure_loss_no_suppress_light_pixels else None
+            lift_ratio = self.adaptive_lift_ratio
+            if tone_anchor_gray is not None:
+                ref_gray, lift_ratio = tone_anchor_gray, 0.0
             loss_ge, loss_pe, _, _, patch_exposure_map, _, _, patch_loss_map = exposure_loss(
                 gray_img,
                 target_exposure=self.exposure_loss_target,
@@ -572,7 +588,7 @@ class ISPEnhancementLossCalculator(nn.Module):
                 training=self.training,
                 exposure_loss_weight=self.exposure_loss_weight,
                 exposure_loss_type=self.expousre_loss_type,
-                adaptive_lift_ratio=self.adaptive_lift_ratio,
+                adaptive_lift_ratio=lift_ratio,
                 ignore_dark_pixels=self.exposure_ignore_dark_pixels,
                 dark_mask=exposure_dark_mask, reference_gray_image=ref_gray)
             self._add_loss(loss_dict, 'loss_global_exposure', loss_ge, float(self.exposure_loss_weight[0]))
@@ -782,7 +798,8 @@ class ISPEnhancementLossCalculator(nn.Module):
             if vis_hook is not None:
                 ranking_save_dir, ranking_img_id = vis_hook('ranking_prepare')
             loss_lb_rank, loss_ub_rank = self.fidelity_ranking_loss(
-                org=ycbcr_nonlinear_org[:, 0:1, ...],
+                org=(tone_anchor_gray.unsqueeze(1) if tone_anchor_gray is not None
+                     else ycbcr_nonlinear_org[:, 0:1, ...]),
                 enhance=ycbcr_nonlinear_enh[:, 0:1, ...],
                 valid_mask=valid_mask,
                 save_dir=ranking_save_dir,

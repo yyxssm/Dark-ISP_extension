@@ -44,6 +44,7 @@ from .image_quality_metrics import (
     default_quality_metrics_accumulator,
     print_quality_metrics_stats,
 )
+from .loss_utils import TONE_ANCHORS, compute_tone_anchor
 from .loss_utils import chromaticity_loss, exposure_loss, L_color, tv_loss_weighted_channelwise, saturation_loss_ycbcr, \
     dark_weight_smoothstep, tv_loss_weighted_vector, L_spa, compute_patch_exposure_map, sat_preserve_loss, \
     sat_preserve_hinge, contrast_preserve_hinge, range_loss, FidelityRankingLoss, L_spa_4D_cosine, HessianSmoothnessLoss, \
@@ -1982,8 +1983,16 @@ class LED_ResNet(BaseModule):
                 use_imagenet_normalization=True,
                 # global ccm1
                 constrain_largeEqual_identity=False,
+                tone_anchor=None,
+                linear_floor_beta=50.0,
                 ):
         super(LED_ResNet, self).__init__(init_cfg)
+        if tone_anchor not in TONE_ANCHORS:
+            raise ValueError(f'Unknown tone_anchor: {tone_anchor}')
+        self.tone_anchor = tone_anchor
+        if not linear_floor_beta > 0:
+            raise ValueError('linear_floor_beta must be positive')
+        self.linear_floor_beta = float(linear_floor_beta)
         self.use_grad_checkpoint = use_grad_checkpoint # [3]
         self.isp_pretrained = isp_pretrained
         self.zero_init_residual = zero_init_residual
@@ -2259,6 +2268,7 @@ class LED_ResNet(BaseModule):
                 exposure_loss_patch_size=exposure_loss_patch_size,
                 exposure_ignore_dark_pixels=exposure_ignore_dark_pixels,
                 exposure_loss_no_suppress_light_pixels=exposure_loss_no_suppress_light_pixels,
+                tone_anchor=tone_anchor,
                 patch_exposure_tv_loss_weight=patch_exposure_tv_loss_weight,
                 exposure_patch_ranking_loss_nonlinear_weight=exposure_patch_ranking_loss_nonlinear_weight,
                 ranking_max_patchs=ranking_max_patchs,
@@ -3181,41 +3191,48 @@ class LED_ResNet(BaseModule):
         is_coco_or_rod_dataset = (
             'coco' in sample_img_path
         )
-        
-        # start_time = time.time()
-        # RAW ()
+
         x_i_filtered = self.raw_filter(x_i) if self.raw_filter_type != 'none' else x_i
-        # n2s weight0，chroma lossn2s mask，n2s loss
-        if self.training and (self.n2s_loss_linear_weight < 0 or self.n2s_loss_nonlinear_weight < 0):
-            x_i_filtered, n2s_mask = self.masker.mask(x_i_filtered, iteration=cur_iter)
-        
-        # ISP enhancement (v3_n2s_ccm_global_map_v2 only)
-        # ========== Default ISP + Linear Enhancement ==========
-        x_l, x_g = default_ISP(x_i, metainfo)
-        default_linear_enhanced_image = x_g.detach()
-        default_enhanced_image = x_l.detach()
+        # Negative n2s_loss_* weights enable spatial input masking and masked chromatic supervision.
+        if self.training and (self.n2s_loss_linear_weight < 0 or
+                              self.n2s_loss_linear_glo_ccm_weight < 0 or
+                              self.n2s_loss_nonlinear_weight < 0):
+            x_i_filtered, n2s_mask = self.masker.mask(x_i_filtered, iteration=(cur_iter or 0))
+        use_masked_input = self.training and n2s_mask is not None
+        if use_masked_input:
+            input_raw = x_i_filtered
+        else:
+            input_raw = x_i
+
+        reference_rgb, reference_linear = default_ISP(x_i, metainfo)
+        default_enhanced_image = reference_rgb.detach()
+        default_linear_enhanced_image = reference_linear.detach()
+        if use_masked_input:
+            _, input_linear_isp_image = default_ISP(input_raw, metainfo)
+        else:
+            input_linear_isp_image = reference_linear
+
         wb_ccm_mat = self.whittened_mat(metainfo)
         linear_enhanced_ccm, glo, local = None, None, None
         if self.params_predictor is not None:
-            linear_enhanced_ccm, glo, local = self.params_predictor(x_i, wb_ccm_mat)
+            linear_enhanced_ccm, glo, local = self.params_predictor(input_raw, wb_ccm_mat)
         if self.normalized_linear_camera_params and local is not None and glo is not None:
             vmin, vmax = local.min(2, keepdim=True)[0].min(3, keepdim=True)[0], local.max(2, keepdim=True)[0].max(3, keepdim=True)[0]
             local = (local - vmin) / (vmax - vmin)
             linear_enhanced_ccm = glo + local
 
-        # Linear enhancement (in RGB space)
         zero = torch.zeros_like(wb_ccm_mat)
         linear_local_ccm_image = None
-        linear_residual = torch.zeros_like(default_linear_enhanced_image)
-        linear_enhanced_image = default_linear_enhanced_image
+        linear_residual = torch.zeros_like(input_linear_isp_image)
+        linear_enhanced_image = input_linear_isp_image
 
         if self.params_predictor is not None:
             linear_local_residual = None
-            local_for_global = default_linear_enhanced_image
+            local_for_global = input_linear_isp_image
 
             if self.enable_local_linear:
-                linear_local_residual, _ = color_transform(x_i, zero, dmat=local)
-                linear_local_ccm_image = linear_local_residual + default_linear_enhanced_image
+                linear_local_residual, _ = color_transform(input_raw, zero, dmat=local)
+                linear_local_ccm_image = linear_local_residual + input_linear_isp_image
                 if is_coco_or_rod_dataset:
                     linear_local_ccm_image = soft_clamp_min0(linear_local_ccm_image)
                 linear_local_ccm_image = F.relu(linear_local_ccm_image)
@@ -3230,22 +3247,21 @@ class LED_ResNet(BaseModule):
                 glo_3x3 = glo.permute(0, 2, 3, 1).reshape(B, H, W, 3, 3)
                 linear_enhanced_image = glo_3x3 @ local_for_global.permute(0, 2, 3, 1).unsqueeze(-1)
                 linear_enhanced_image = linear_enhanced_image.squeeze(-1).permute(0, 3, 1, 2)
-                linear_enhanced_image = soft_clamp_min0(linear_enhanced_image)
+                linear_enhanced_image = soft_clamp_min0(linear_enhanced_image, beta=self.linear_floor_beta)
             else:
                 glo = None
                 if self.enable_local_linear:
                     linear_enhanced_image = linear_local_ccm_image
                 else:
-                    linear_enhanced_image = default_linear_enhanced_image
+                    linear_enhanced_image = input_linear_isp_image
 
             if self.enable_local_linear:
                 linear_residual = linear_local_residual
             elif self.enable_global_linear:
-                linear_residual = linear_enhanced_image - default_linear_enhanced_image
+                linear_residual = linear_enhanced_image - input_linear_isp_image
             else:
-                linear_residual = torch.zeros_like(default_linear_enhanced_image)
+                linear_residual = torch.zeros_like(input_linear_isp_image)
 
-        # Clamp linear enhanced image
         linear_enhanced_image = torch.clamp(linear_enhanced_image, max=1.0)
 
         # ========== Nonlinear Enhancement (RGB) ==========
@@ -3448,9 +3464,15 @@ class LED_ResNet(BaseModule):
                 elif self.img_type_for_loss == 'nonlinear':
                     gray_img = ycbcr_nonlinear_enh[:, 0, ...]
             
-                # target，default ISPreference
-                if self.exposure_loss_no_suppress_light_pixels:
-                    # reference_gray = rgb_to_grayscale(default_enhanced_image).squeeze(1)
+                adaptive_lift_ratio = self.adaptive_lift_ratio
+                ranking_org_gray = ycbcr_nonlinear_org[:, 0:1, ...]
+                if self.tone_anchor is not None:
+                    tone_anchor_img = compute_tone_anchor(default_linear_enhanced_image, self.exposure_loss_target,
+                                                          valid_mask=valid_mask, mode=self.tone_anchor)
+                    reference_gray = rgb_to_ycbcr(tone_anchor_img)[:, 0, ...]
+                    ranking_org_gray = reference_gray.unsqueeze(1)
+                    adaptive_lift_ratio = 0.0
+                elif self.exposure_loss_no_suppress_light_pixels:
                     reference_gray = ycbcr_nonlinear_org[:, 0, ...]
                 else:
                     reference_gray = None
@@ -3463,19 +3485,14 @@ class LED_ResNet(BaseModule):
                                                                             training=not self._is_testing,
                                                                             exposure_loss_weight=self.exposure_loss_weight,
                                                                             exposure_loss_type=self.expousre_loss_type,
+                                                                            adaptive_lift_ratio=adaptive_lift_ratio,
                                                                             ignore_dark_pixels=self.exposure_ignore_dark_pixels,
-                                                                            # linear
-                                                                            # gray_img，dark mask
-                                                                            # TODO: dark mask，hard mask
                                                                             dark_mask=exposure_default_linear_enhanced_dark_mask,
                                                                             reference_gray_image=reference_gray,
                                                                             )
                 self._add_loss(loss_dict, 'loss_global_exposure', loss_global_exposure, self.exposure_loss_weight[0])
                 self._add_loss(loss_dict, 'loss_patch_exposure', loss_patch_exposure, self.exposure_loss_weight[1])
             
-                # Patch (tv_loss_weighted)
-                # patch_mean_tensor: [B, 1, H', W'], valid_patches_tensor: [B, 1, H', W']
-                # tv_loss_weightedvalid_mask[B, H, W]
                 if self.patch_exposure_tv_loss_weight > 0:
                     loss_patch_exposure_tv, _, _ = tv_loss_weighted_channelwise(
                         patch_mean_tensor, 
@@ -3485,7 +3502,7 @@ class LED_ResNet(BaseModule):
                     self._add_loss(loss_dict, 'loss_patch_exposure_tv', loss_patch_exposure_tv, self.patch_exposure_tv_loss_weight)
             
                 if sum(self.exposure_patch_ranking_loss_nonlinear_weight) > 0:
-                    loss_lower_bound_ranking, loss_upper_bound_ranking = self.fidelity_ranking_loss(org=ycbcr_nonlinear_org[:, 0:1, ...],
+                    loss_lower_bound_ranking, loss_upper_bound_ranking = self.fidelity_ranking_loss(org=ranking_org_gray,
                                                                              enhance=ycbcr_nonlinear_enh[:, 0:1, ...],
                                                                              valid_mask=valid_mask,
                                                                              save_dir=self.ranking_vis_dir if self.visualize_ranking else None,

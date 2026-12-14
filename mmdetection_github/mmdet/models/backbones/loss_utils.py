@@ -1816,3 +1816,40 @@ class RobustEdgeWeightCalculator(nn.Module):
             weights = -F.max_pool2d(-weights, kernel_size=k, stride=1, padding=self.dilate_radius)
 
         return weights
+
+
+TONE_ANCHORS = (None, 'expcomp', 'expcomp_smoothstep')
+
+
+@torch.no_grad()
+def compute_tone_anchor(linear_rgb, target_exposure, valid_mask=None, mode='expcomp_smoothstep',
+                        gamma=2.2, iters=30):
+    """Exposure-compensated camera tone anchor derived solely from dark P * I_raw without gradients."""
+    lin = linear_rgb.clamp(0, 1)
+    b = lin.shape[0]
+    if valid_mask is None:
+        w = torch.ones_like(lin[:, 0])
+    else:
+        w = valid_mask.to(lin.dtype)
+        if w.dim() == 4:
+            w = w[:, 0]
+    wsum = w.sum(dim=(1, 2)).clamp_min(1.0)
+
+    def render(k):
+        x = (lin * k.view(b, 1, 1, 1)).clamp(1e-8, 1.0) ** (1.0 / gamma)
+        if mode == 'expcomp_smoothstep':
+            x = x * x * (3.0 - 2.0 * x)
+        return x
+
+    def mean_y(x):
+        y = 0.299 * x[:, 0] + 0.587 * x[:, 1] + 0.114 * x[:, 2]
+        return (y * w).sum(dim=(1, 2)) / wsum
+
+    lo = torch.full((b,), -10.0, device=lin.device, dtype=lin.dtype)
+    hi = torch.full((b,), 10.0, device=lin.device, dtype=lin.dtype)
+    for _ in range(iters):
+        mid = (lo + hi) / 2
+        under = mean_y(render(2.0 ** mid)) < target_exposure
+        lo = torch.where(under, mid, lo)
+        hi = torch.where(under, hi, mid)
+    return render(2.0 ** ((lo + hi) / 2))

@@ -35,6 +35,7 @@ from mmdet.models.backbones.LED_Adapter.noise_predictor import Params_Predictor,
     Matrix_Predictor_v3, Color_Level_Process_v3, Weight_Merge, Matrix_Predictor_v1_5, Level, Matrix_Predictor_v4, \
         Color_Level_Process_v4, Zero_DCE, Matrix_Predictor_v5, NILUT, YYXColor_Level_Process_gamma, \
         YYX_Matrix_Predictor_v2, YYX_Matrix_Predictor_v2_global_map
+from mmdet.models.backbones.n2s_utils import Masker
 from mmdet.models.backbones.loss_utils import chromaticity_loss
 from mmdet.models.backbones.isp_loss_calculator import ISPEnhancementLossCalculator
 from mmdet.models.backbones.isp_loss_visualizer import ISPLossVisualizer
@@ -610,6 +611,9 @@ class DarkISP_RAW_MixVisionTransformer(BaseModule):
                 calculate_perceptual_metrics=False,
                 normal_image_root=None,
                 dark_image_root=None,
+                adaptive_lift_ratio=1.0,
+                tone_anchor=None,
+                n2s_input_masking=True,
                 **kwargs
                 ):
         super().__init__(init_cfg=init_cfg)
@@ -738,10 +742,12 @@ class DarkISP_RAW_MixVisionTransformer(BaseModule):
             # exposure loss
             exposure_loss_weight=exposure_loss_weight,
             expousre_loss_type=expousre_loss_type,
+            adaptive_lift_ratio=adaptive_lift_ratio,
             exposure_loss_target=exposure_loss_target,
             exposure_loss_patch_size=exposure_loss_patch_size,
             exposure_ignore_dark_pixels=exposure_ignore_dark_pixels,
             exposure_loss_no_suppress_light_pixels=exposure_loss_no_suppress_light_pixels,
+            tone_anchor=tone_anchor,
             patch_exposure_tv_loss_weight=patch_exposure_tv_loss_weight,
             exposure_patch_ranking_loss_nonlinear_weight=exposure_patch_ranking_loss_nonlinear_weight,
             ranking_max_patchs=ranking_max_patchs,
@@ -836,6 +842,16 @@ class DarkISP_RAW_MixVisionTransformer(BaseModule):
         )
         self._backbone_losses = {}
         self.calculate_perceptual_metrics = calculate_perceptual_metrics
+        self._n2s_any = (
+            n2s_loss_linear_weight < 0
+            or n2s_loss_linear_glo_ccm_weight < 0
+            or n2s_loss_nonlinear_weight < 0
+        )
+        self.n2s_input_masking = bool(n2s_input_masking)
+        if self.n2s_input_masking and self._n2s_any:
+            self.masker = Masker(
+                width=3, mode='interpolate', infer_single_pass=False,
+                include_mask_as_input=False)
 
         # rank（）
         if dist.is_available() and dist.is_initialized():
@@ -1755,24 +1771,33 @@ class DarkISP_RAW_MixVisionTransformer(BaseModule):
             # x_i = x.clip(0, 1)
             default_enhanced_image, default_linear_enhanced_image = default_ISP(x_i, metainfo)
             default_linear_enhanced_image = default_linear_enhanced_image.detach()
+            n2s_mask = None
+            input_raw = x_i
+            input_linear_isp_image = default_linear_enhanced_image
+            if self.n2s_input_masking and self.training and self._n2s_any:
+                from mmengine.logging import MessageHub
+                _cur_iter = MessageHub.get_current_instance().get_info('iter') or 0
+                input_raw, n2s_mask = self.masker.mask(x_i, iteration=_cur_iter)
+                _, input_linear_isp_image = default_ISP(input_raw, metainfo)
+                input_linear_isp_image = input_linear_isp_image.detach()
 
             wb_ccm_mat = None
             linear_enhanced_ccm, glo, local = None, None, None
             if self.params_predictor is not None:
                 wb_ccm_mat = self.whittened_mat(metainfo)
                 linear_enhanced_ccm, glo, local = self.params_predictor(
-                    x_i, wb_ccm_mat)
+                    input_raw, wb_ccm_mat)
             B, _, H, W = x_i.shape
 
-            linear_enhanced_image = default_linear_enhanced_image
-            local_for_global = default_linear_enhanced_image
+            linear_enhanced_image = input_linear_isp_image
+            local_for_global = input_linear_isp_image
 
             if self.enable_local_linear and local is not None:
                 zero = torch.zeros_like(wb_ccm_mat)
                 linear_local_residual, _ = color_transform(
-                    x_i, zero, dmat=local)
+                    input_raw, zero, dmat=local)
                 linear_local_ccm_image = (
-                    linear_local_residual + default_linear_enhanced_image)
+                    linear_local_residual + input_linear_isp_image)
                 linear_local_ccm_image = soft_clamp_min0(linear_local_ccm_image)
                 linear_local_ccm_image = F.relu(linear_local_ccm_image)
                 linear_enhanced_image = linear_local_ccm_image
@@ -1821,6 +1846,7 @@ class DarkISP_RAW_MixVisionTransformer(BaseModule):
                 vis_hook=vis_hook,
             )
             isp_kwargs.update(
+                n2s_mask=n2s_mask if self.version in ['v3_n2s_ccm_global_map_v2'] else None,
                 linear_enhanced_image=linear_enhanced_image,
                 default_linear_enhanced_image=default_linear_enhanced_image,
                 linear_local_ccm_image=linear_local_ccm_image,
